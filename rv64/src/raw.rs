@@ -3710,6 +3710,111 @@ pub const fn trap_callback(unit_arg: ()) {
     ()
 }
 
+fn numbered_csr_name_matches(
+    name: &str,
+    prefix: &str,
+    suffix: &str,
+    minimum: u8,
+    maximum: u8,
+) -> bool {
+    let digits = match name.strip_prefix(prefix) {
+        Some(rest) => match rest.strip_suffix(suffix) {
+            Some(digits) if !digits.is_empty() => digits,
+            _ => return false,
+        },
+        None => return false,
+    };
+
+    match digits.parse::<u8>() {
+        Ok(number) => minimum <= number && number <= maximum,
+        Err(_) => false,
+    }
+}
+
+/// Reports whether a string is accepted by `csr_name_map_backwards`.
+///
+/// The Flashpoint assembler uses this predicate before converting a CSR name.
+/// Sail 0.19 no longer emits the mapping predicate automatically, so keep this
+/// compatibility wrapper alongside the generated mapping.
+pub fn csr_name_map_backwards_matches(name: &'static str) -> bool {
+    matches!(
+        name,
+        "misa"
+            | "mstatus"
+            | "mseccfg"
+            | "mseccfgh"
+            | "menvcfg"
+            | "menvcfgh"
+            | "senvcfg"
+            | "mie"
+            | "mip"
+            | "medeleg"
+            | "medelegh"
+            | "mideleg"
+            | "mcause"
+            | "mtval"
+            | "mscratch"
+            | "scounteren"
+            | "mcounteren"
+            | "mcountinhibit"
+            | "mvendorid"
+            | "marchid"
+            | "mimpid"
+            | "mhartid"
+            | "mconfigptr"
+            | "sstatus"
+            | "sip"
+            | "sie"
+            | "sscratch"
+            | "scause"
+            | "stval"
+            | "tselect"
+            | "tdata1"
+            | "tdata2"
+            | "tdata3"
+            | "vstart"
+            | "vxsat"
+            | "vxrm"
+            | "vcsr"
+            | "vl"
+            | "vtype"
+            | "vlenb"
+            | "stvec"
+            | "sepc"
+            | "mtvec"
+            | "mepc"
+            | "scountovf"
+            | "seed"
+            | "cycle"
+            | "time"
+            | "instret"
+            | "cycleh"
+            | "timeh"
+            | "instreth"
+            | "mcycle"
+            | "minstret"
+            | "mcycleh"
+            | "minstreth"
+            | "fflags"
+            | "frm"
+            | "fcsr"
+            | "mcyclecfg"
+            | "mcyclecfgh"
+            | "minstretcfg"
+            | "minstretcfgh"
+            | "stimecmp"
+            | "stimecmph"
+            | "satp"
+    ) || numbered_csr_name_matches(name, "pmpcfg", "", 0, 15)
+        || numbered_csr_name_matches(name, "pmpaddr", "", 0, 63)
+        || numbered_csr_name_matches(name, "hpmcounter", "", 3, 31)
+        || numbered_csr_name_matches(name, "hpmcounter", "h", 3, 31)
+        || numbered_csr_name_matches(name, "mhpmevent", "", 3, 31)
+        || numbered_csr_name_matches(name, "mhpmcounter", "", 3, 31)
+        || numbered_csr_name_matches(name, "mhpmcounter", "h", 3, 31)
+        || hex_bits_12_backwards_matches(name)
+}
+
 /// csr_name_map_backwards
 /// 
 /// Generated from the Sail sources.
