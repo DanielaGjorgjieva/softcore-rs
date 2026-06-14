@@ -378,6 +378,8 @@ pub const fn new_core(config: raw::Config) -> Core {
         cur_inst: bv(0),
         misa: raw::Misa { bits: bv(0) },
         mstatus: raw::Mstatus { bits: bv(0) },
+        mseccfg: raw::Mseccfg_ent { bits: bv(0) },
+        mseccfgh: bv(0),
         menvcfg: raw::MEnvcfg { bits: bv(0) },
         senvcfg: raw::SEnvcfg { bits: bv(0) },
         mie: raw::Minterrupts { bits: bv(0) },

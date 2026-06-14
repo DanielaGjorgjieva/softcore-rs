@@ -32,6 +32,10 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
   open Context
   module SSet = Types.SSet
 
+  let smap_of_list xs =
+    List.fold_left (fun acc (k, v) -> SMap.add k v acc) SMap.empty xs
+  ;;
+
   type function_kind =
     | FunKindFunc
     | FunKindUnion of string * string
@@ -139,7 +143,12 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
       (* The path has the shape: /XXX/username/.opam/default/share/sail/xxx*)
       if Option.is_some (List.find_opt (fun s -> s = ".opam") segments)
       then (
-        match List.find_index (fun x -> x = "share") segments with
+        let rec find_share_index i = function
+          | [] -> None
+          | x :: tail ->
+            if x = "share" then Some i else find_share_index (i + 1) tail
+        in
+        match find_share_index 0 segments with
         | Some n -> String.concat "/" (drop (n + 1) segments)
         | None -> s)
       else s
@@ -243,7 +252,7 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
     | P_list _ -> RsPatId "TODO_PAT_list"
     | P_cons (_, _) -> RsPatId "TODO_PAT_cons"
     | P_string_append _ -> RsPatId "TODO_PAT_string_append"
-    | P_struct (_, _) -> RsPatId "TODO_PAT_struct"
+    | P_struct (_, _, _) -> RsPatId "TODO_PAT_struct"
 
   (** Translate a Sail binary operation into a Rust Binary operation.
 
@@ -413,7 +422,7 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
     | E_vector_append (exp1, exp2) -> RsTodo "E_vector_append"
     | E_list exp_list -> RsTodo "E_list"
     | E_cons (exp1, exp2) -> RsTodo "E_cons"
-    | E_struct fexp_list ->
+    | E_struct (_, fexp_list) ->
       let typ = typ_to_rust typ in
       RsStruct (strip_generic_parameters typ, process_fexp_entries ctx fexp_list)
     | E_struct_update (exp, fexp_list) ->
@@ -667,7 +676,7 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
           ( RsPatId (sanitize_id (string_of_id id))
           , List.flatten (List.map process_args_pat pats) )
       ]
-    | P_struct (id_pat_list, field_pat_wildcard) -> [ RsPatId "TodoArgsStruct" ]
+    | P_struct (_struct_name, id_pat_list, field_pat_wildcard) -> [ RsPatId "TodoArgsStruct" ]
     | P_list pats -> [ RsPatId "TodoArgsList" ]
     | P_var (var, typ) -> [ RsPatId "TodoArgsVar" ]
     | P_cons (h, t) -> [ RsPatId "TodoArgsCons" ]
@@ -970,7 +979,7 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
         (fun s (fields, typ) ->
            build_struct (String.split_on_char '.' fields) (typ_to_rust typ) s)
         SMap.empty
-        (SMap.to_list config_map)
+        (SMap.bindings config_map)
     in
     let rec cfg_struct_to_rust (s : field_kind SMap.t) (name_suffix : string)
       : rs_obj list
@@ -986,7 +995,7 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
           let struct_typ = RsTypId ("Config" ^ String.capitalize_ascii field_name) in
           fields @ [ field_name, struct_typ ], structs @ cfg_struct_to_rust s field_name
       in
-      let fields, structs = List.fold_left fold_acc ([], []) (SMap.to_list s) in
+      let fields, structs = List.fold_left fold_acc ([], []) (SMap.bindings s) in
       let struct_name = "Config" ^ String.capitalize_ascii name_suffix in
       [ mk_struct struct_name fields ] @ structs
     in
@@ -1325,7 +1334,7 @@ module Codegen (CodegenConfig : CODEGEN_CONFIG) = struct
       let rust_program = sail_to_rust ast ctx in
       (* Update context with all function definitions *)
       let funs = get_funs rust_program in
-      let defs = defs_merge ctx.defs { defs_empty with funmap = SMap.of_list funs } in
+      let defs = defs_merge ctx.defs { defs_empty with funmap = smap_of_list funs } in
       let ctx = { ctx with defs } in
       let rust_program = Rust_transform.transform rust_program ctx in
       let rust_program_string = string_of_rs_prog rust_program in

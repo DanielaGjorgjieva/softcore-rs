@@ -1,11 +1,11 @@
 diff --git a/model/CMakeLists.txt b/model/CMakeLists.txt
-index 1849d680..0cfabbb5 100644
+index 1849d68..0cfabbb 100644
 --- a/model/CMakeLists.txt
 +++ b/model/CMakeLists.txt
 @@ -234,6 +234,24 @@ foreach (xlen IN ITEMS 32 64)
                      set(coverage_args)
                  endif()
- 
+
 +                add_custom_command(
 +                    DEPENDS ${sail_srcs}
 +                    OUTPUT /tmp/raw-${arch}.rs
@@ -27,33 +27,385 @@ index 1849d680..0cfabbb5 100644
                  add_custom_command(
                      DEPENDS ${sail_srcs}
                      OUTPUT ${c_model} ${branch_info_file}
+diff --git a/model/riscv_insts_base.sail b/model/riscv_insts_base.sail
+index 4f5d6ab..8d5b20f 100644
+--- a/model/riscv_insts_base.sail
++++ b/model/riscv_insts_base.sail
+@@ -529,6 +529,64 @@ function clause execute (FENCE_TSO(pred, succ)) = {
+ mapping clause assembly = FENCE_TSO(pred, succ)
+   <-> "fence.tso" ^ spc() ^ fence_bits(pred) ^ sep() ^ fence_bits(succ)
+
++/* ************************ FlashPoint ******************************** */
++union clause ast = ENTER_ANCHOR : (regidx, regidx)
++
++mapping clause encdec = ENTER_ANCHOR(rs1, rs2)
++  <-> 0b0000000 @ encdec_reg(rs2) @ encdec_reg(rs1) @ 0b001 @ 0b00000 @ 0b0101011
++
++function clause execute ENTER_ANCHOR(rs1, rs2) = {
++  if   cur_privilege != Machine
++  then Illegal_Instruction()
++  // Todo: illegal if smepmp is enabled
++  else {
++    // set next pc to PMPADDR 0
++    match get_highest_priority_pmp_sa() {
++      Some(pmp0_sa) => { set_next_pc(pmp0_sa);
++        // disable interrupts
++        // Question: Should we do MPIE = MIE, in enter, and then, MIE = MPIE in exit
++        // Which is similar to what happens in an ecall and mret ...
++        mstatus[MIE]  = 0b0;
++        // unlock all PMPs
++        unlock_all_pmps();
++        RETIRE_SUCCESS
++      },
++      None() => Illegal_Instruction(),
++    }
++  }
++}
++
++mapping clause assembly = ENTER_ANCHOR(rs1, rs2)
++  <-> "enter_anchor" ^ spc() ^ reg_name(rs1) ^ sep() ^ reg_name(rs2)
++
++
++/* ************************ FlashPoint ******************************** */
++union clause ast = EXIT_ANCHOR : (regidx, regidx)
++
++mapping clause encdec = EXIT_ANCHOR(rs1, rs2)
++  <-> 0b0000000 @ encdec_reg(rs2) @ encdec_reg(rs1) @ 0b000 @ 0b00000 @ 0b0101011
++
++function clause execute EXIT_ANCHOR(rs1, rs2) = {
++  if   cur_privilege != Machine
++  then Illegal_Instruction()
++  // Todo: illegal if smepmp is enabled
++  else {
++    // lock PMP 0
++    if lock_highest_priority_pmp()
++    then {
++      // set next pc to exit addr
++      set_next_pc(X(rs1));
++      RETIRE_SUCCESS
++    } else {
++      Illegal_Instruction()
++    }
++  }
++}
++
++mapping clause assembly = EXIT_ANCHOR(rs1, rs2)
++  <-> "exit_anchor" ^ spc() ^ reg_name(rs1) ^ sep() ^ reg_name(rs2)
++
++
+ /* ****************************************************************** */
+ union clause ast = ECALL : unit
+
+diff --git a/model/riscv_pmp_control.sail b/model/riscv_pmp_control.sail
+index 09a6349..ef5ac81 100644
+--- a/model/riscv_pmp_control.sail
++++ b/model/riscv_pmp_control.sail
+@@ -7,6 +7,29 @@
+ /*=======================================================================================*/
+
+
++/* address ranges */
++
++// [min, max) of the matching range, in units of 4 bytes.
++type pmp_addr_range_in_words = option((xlenbits, xlenbits))
++
++function pmpAddrRange(cfg: Pmpcfg_ent, pmpaddr: xlenbits, prev_pmpaddr: xlenbits) -> pmp_addr_range_in_words = {
++  match pmpAddrMatchType_of_bits(cfg[A]) {
++    OFF   => None(),
++    TOR   => Some((prev_pmpaddr, pmpaddr)),
++    NA4   => {
++      assert(sys_pmp_grain() < 1, "NA4 cannot be selected when PMP grain G >= 1.");
++      let lo = pmpaddr;
++      Some((lo, lo + 1))
++    },
++    NAPOT => {
++      let mask = pmpaddr ^ (pmpaddr + 1);
++      let lo = pmpaddr & (~(mask));
++      let len = mask + 1;
++      Some((lo, lo + len))
++    },
++  }
++}
++
+ /* permission checks */
+
+ val pmpCheckRWX: (Pmpcfg_ent, AccessType(ext_access_type)) -> bool
+@@ -18,6 +41,44 @@ function pmpCheckRWX(ent, acc) =
+     InstructionFetch() => ent[X] == 0b1,
+   }
+
++// Check PMP permissions, including Smepmp's Machine Mode Lockdown mode.
++val pmpCheckPerms: (Pmpcfg_ent, AccessType(ext_access_type), Privilege) -> bool
++function pmpCheckPerms(ent, acc, priv) = {
++  match mseccfg[MML] {
++    0b1 =>
++      match (ent[L], ent[R], ent[W], ent[X]) {
++        (0b1, 0b0, 0b1, _) =>
++          match acc {
++            InstructionFetch() => true,
++            Read(_)            => priv == Machine & ent[X] == 0b1,
++            _                  => false,
++          },
++        (0b0, 0b0, 0b1, _) =>
++          match acc {
++            Read(_)  => true,
++            Write(_) => priv == Machine | ent[X] == 0b1,
++            _        => false,
++          },
++        (0b1, 0b1, 0b1, 0b1) =>
++          match acc {
++            Read(_) => true,
++            _       => false,
++          },
++        (_, _, _, _) =>
++          if (priv == Machine) == pmpLockBit(ent)
++          then pmpCheckRWX(ent, acc)
++          else false,
++      },
++    0b0 =>
++      match priv {
++        Machine => if   pmpLockBit(ent)
++                   then pmpCheckRWX(ent, acc)
++                   else true,
++        _       => pmpCheckRWX(ent, acc),
++      }
++  }
++}
++
+
+ /* matching logic */
+
+@@ -86,7 +147,7 @@ function pmpMatchEntry(addr: physaddr, width: xlenbits, acc: AccessType(ext_acce
+   match pmpMatchAddr(addr, width, ent, pmpaddr, prev_pmpaddr) {
+     PMP_NoMatch      => PMP_Continue,
+     PMP_PartialMatch => PMP_Fail,
+-    PMP_Match        => if pmpCheckRWX(ent, acc) | (priv == Machine & not(pmpLocked(ent)))
++    PMP_Match        => if pmpCheckPerms(ent, acc, priv)
+                         then PMP_Success
+                         else PMP_Fail
+   }
+@@ -114,7 +175,68 @@ function pmpCheck forall 'n, 'n > 0. (addr: physaddr, width: int('n), acc: Acces
+       PMP_Continue => (),
+     }
+   };
+-  if priv == Machine then None() else Some(accessToFault(acc))
++  match priv {
++    Machine =>
++      if mseccfg[MMWP] == 0b1
++      then Some(accessToFault(acc))
++      else if mseccfg[MML] == 0b1
++      then match acc {
++             InstructionFetch() => Some(accessToFault(acc)),
++             _                  => None(),
++           }
++      else None(),
++    _ => Some(accessToFault(acc)),
++  }
++}
++
++function lock_highest_priority_pmp() -> bool = {
++  assert(
++    sys_pmp_count() == 16 | sys_pmp_count() == 64,
++    "sys_pmp_count() must be non-zero: 16, or 64"
++  );
++
++  match pmpAddrMatchType_of_bits(pmpcfg_n[0][A]) {
++    NAPOT => { pmpcfg_n[0][L] = 0b1; true },
++    OFF   =>
++      match pmpAddrMatchType_of_bits(pmpcfg_n[1][A]) {
++        TOR => { pmpcfg_n[1][L] = 0b1; true },
++        _   => false,
++      },
++    _ => false,
++  }
++}
++
++function unlock_all_pmps() -> unit = {
++  // This is the only way to unlock previously locked PMPs.
++  // It must only be used by the ENTER_ANCHOR instruction.
++  assert(
++    sys_pmp_count() == 16 | sys_pmp_count() == 64,
++    "sys_pmp_count() must be non-zero: 16, or 64"
++  );
++
++  foreach (i from 0 to 63) {
++    pmpcfg_n[i] = [pmpcfg_n[i] with L = 0b0];
++  };
++}
++
++function get_highest_priority_pmp_sa() -> option(xlenbits) = {
++  match pmpAddrMatchType_of_bits(pmpcfg_n[0][A]) {
++    NAPOT =>
++      match pmpAddrRange(pmpcfg_n[0], pmpReadAddrReg(0), zeros()) {
++        Some((lo, _)) => Some(lo),
++        None()        => None(),
++      },
++    OFF =>
++      match pmpAddrMatchType_of_bits(pmpcfg_n[1][A]) {
++        TOR =>
++          match pmpAddrRange(pmpcfg_n[1], pmpReadAddrReg(1), pmpReadAddrReg(0)) {
++            Some((lo, _)) => Some(lo),
++            None()        => None(),
++          },
++        _ => None(),
++      },
++    _ => None(),
++  }
+ }
+
+ function reset_pmp() -> unit = {
+@@ -123,6 +245,9 @@ function reset_pmp() -> unit = {
+     "sys_pmp_count() must be 0, 16, or 64"
+   );
+
++  mseccfg = [mseccfg with RLB = 0b0, MML = 0b0, MMWP = 0b0];
++  mseccfgh = zeros();
++
+   foreach (i from 0 to 63) {
+     // On reset the PMP register's A and L bits are set to 0 unless the plaform
+     // mandates a different value.
 diff --git a/model/riscv_pmp_regs.sail b/model/riscv_pmp_regs.sail
-index 0eacf8cb..a518ca0e 100644
+index 0eacf8c..40787f7 100644
 --- a/model/riscv_pmp_regs.sail
 +++ b/model/riscv_pmp_regs.sail
-@@ -231,7 +231,7 @@ mapping clause csr_name_map = 0x3EE  <-> "pmpaddr62"
+@@ -89,22 +89,26 @@ function pmpReadAddrReg(n : range(0, 63)) -> xlenbits = {
+ }
+
+ /* Helpers to handle locked entries */
+-function pmpLocked(cfg: Pmpcfg_ent) -> bool =
++function pmpLockBit(cfg: Pmpcfg_ent) -> bool =
+    cfg[L] == 0b1
+
++function pmpLocked(cfg: Pmpcfg_ent) -> bool =
++   pmpLockBit(cfg) & mseccfg[RLB] == 0b0
++
+ function pmpTORLocked(cfg: Pmpcfg_ent) -> bool =
+-   (cfg[L] == 0b1) & (pmpAddrMatchType_of_bits(cfg[A]) == TOR)
++   pmpLocked(cfg) & (pmpAddrMatchType_of_bits(cfg[A]) == TOR)
+
+-function pmpWriteCfg(n: range(0, 63), cfg: Pmpcfg_ent, v: bits(8)) -> Pmpcfg_ent =
+-  if pmpLocked(cfg) then cfg
++function pmpWriteCfg(n: range(0, 63), old_cfg: Pmpcfg_ent, v: bits(8)) -> Pmpcfg_ent =
++  if pmpLocked(old_cfg) then old_cfg
+   else {
+     // Bits 5 and 6 are zero.
+     let cfg = Mk_Pmpcfg_ent(v & 0x9f);
+
+-    // "The R, W, and X fields form a collective WARL field for which the combinations with R=0 and W=1 are reserved."
+-    // In this implementation if R=0 and W=1 then R, W and X are all set to 0.
+-    // This is the least risky option from a security perspective.
+-    let cfg = if cfg[W] == 0b1 & cfg[R] == 0b0 then [cfg with X = 0b0, W = 0b0, R = 0b0] else cfg;
++    // Without MML, R=0/W=1 is a reserved collective WARL encoding.
++    // With MML, some of those encodings are repurposed by Smepmp.
++    let cfg = if mseccfg[MML] == 0b0 & cfg[W] == 0b1 & cfg[R] == 0b0
++              then [cfg with W = 0b0]
++              else cfg;
+
+     // "When G >= 1, the NA4 mode is not selectable."
+     // In this implementation we set it to OFF if NA4 is selected.
+@@ -113,7 +117,15 @@ function pmpWriteCfg(n: range(0, 63), cfg: Pmpcfg_ent, v: bits(8)) -> Pmpcfg_ent
+               then [cfg with A = pmpAddrMatchType_to_bits(OFF)]
+               else cfg;
+
+-    cfg
++    if mseccfg[MML] == 0b1 & mseccfg[RLB] == 0b0 & cfg[L] == 0b1
++    then match (cfg[R], cfg[W], cfg[X]) {
++           (0b0, 0b0, 0b1) => old_cfg,
++           (0b0, 0b1, 0b0) => old_cfg,
++           (0b0, 0b1, 0b1) => old_cfg,
++           (0b1, 0b0, 0b1) => old_cfg,
++           (_, _, _)       => cfg,
++         }
++    else cfg
+   }
+
+ function pmpWriteCfgReg(n : range(0, 15), v : xlenbits) -> unit = {
+@@ -147,6 +159,28 @@ function pmpWriteAddrReg(n : range(0, 63), v : xlenbits) -> unit = {
+   );
+ }
+
++function pmpAnyLocked() -> bool = {
++  foreach (i from 0 to 63) {
++    if i < sys_pmp_count() & pmpLockBit(pmpcfg_n[i])
++    then return true;
++  };
++  false
++}
++
++function mseccfgWrite(reg: Mseccfg_ent, v: xlenbits) -> Mseccfg_ent = {
++  let legal_v : Mseccfg_ent = Mk_Mseccfg_ent(zero_extend(v[2 .. 0]));
++  let reg : Mseccfg_ent = match (reg[RLB], legal_v[RLB]) {
++    (0b0, 0b1) => if pmpAnyLocked() then reg else [reg with RLB = legal_v[RLB]],
++    (_, _)     => [reg with RLB = legal_v[RLB]],
++  };
++  match (reg[MML], reg[MMWP]) {
++    (0b0, 0b0) => [reg with MMWP = legal_v[MMWP], MML = legal_v[MML]],
++    (0b0, 0b1) => [reg with MML = legal_v[MML]],
++    (0b1, 0b0) => [reg with MMWP = legal_v[MMWP]],
++    (0b1, 0b1) => reg,
++  }
++}
++
+ /* PMP CSRs */
+ mapping clause csr_name_map = 0x3A0  <-> "pmpcfg0"
+ mapping clause csr_name_map = 0x3A1  <-> "pmpcfg1"
+@@ -231,7 +265,7 @@ mapping clause csr_name_map = 0x3EE  <-> "pmpaddr62"
  mapping clause csr_name_map = 0x3EF  <-> "pmpaddr63"
- 
+
  // pmpcfgN
 -function clause is_CSR_defined(0x3A) @ idx : bits(4) = sys_pmp_count() > unsigned(idx) & (idx[0] == bitzero | xlen == 32)
 +function clause is_CSR_defined(0x3A) @ idx : bits(4) = sys_pmp_count() > 4 * unsigned(idx) & (idx[0] == bitzero | xlen == 32)
  function clause read_CSR(0x3A @ idx : bits(4) if idx[0] == bitzero | xlen == 32) = pmpReadCfgReg(unsigned(idx))
  function clause write_CSR((0x3A @ idx : bits(4), value) if idx[0] == bitzero | xlen == 32) = {
    let idx = unsigned(idx);
+diff --git a/model/riscv_sys_regs.sail b/model/riscv_sys_regs.sail
+index 15b54f7..ce9b313 100644
+--- a/model/riscv_sys_regs.sail
++++ b/model/riscv_sys_regs.sail
+@@ -295,6 +295,29 @@ function clause write_CSR((0x300, value) if xlen == 64) = { mstatus = legalize_m
+ function clause write_CSR((0x300, value) if xlen == 32) = { mstatus = legalize_mstatus(mstatus, mstatus.bits[63 .. 32] @ value); mstatus.bits[31 .. 0] }
+ function clause write_CSR((0x310, value) if xlen == 32) = { mstatus = legalize_mstatus(mstatus, value @ mstatus.bits[31 .. 0]); mstatus.bits[63 .. 32] }
+
++bitfield Mseccfg_ent : xlenbits = {
++  RLB  : 2,      /* Rule Locking Bypass */
++  MMWP : 1,      /* Machine Mode Whitelist Policy */
++  MML  : 0       /* Machine Mode Lockdown */
++}
++
++register mseccfg  : Mseccfg_ent = Mk_Mseccfg_ent(zeros())
++register mseccfgh : bits(32) = zeros()
++
++val mseccfgWrite : (Mseccfg_ent, xlenbits) -> Mseccfg_ent
++
++mapping clause csr_name_map = 0x747 <-> "mseccfg"
++mapping clause csr_name_map = 0x757 <-> "mseccfgh"
++
++function clause is_CSR_defined(0x747) = true // mseccfg
++function clause is_CSR_defined(0x757) = xlen == 32 // mseccfgh
++
++function clause read_CSR(0x747) = mseccfg.bits
++function clause read_CSR(0x757 if xlen == 32) = mseccfgh
++
++function clause write_CSR(0x747, value) = { mseccfg = mseccfgWrite(mseccfg, value); mseccfg.bits }
++function clause write_CSR((0x757, _) if xlen == 32) = mseccfgh
++
+ /* architecture and extension checks */
+
+ function cur_architecture() -> Architecture = {
 diff --git a/model/riscv_zvk_utils.sail b/model/riscv_zvk_utils.sail
-index 38ca0018..3aaf13a3 100644
+index 38ca001..3aaf13a 100644
 --- a/model/riscv_zvk_utils.sail
 +++ b/model/riscv_zvk_utils.sail
 @@ -14,7 +14,11 @@ function zvk_valid_reg_overlap(rs, rd, emul_pow) = {
    (rs_int + reg_group_size <= rd_int) | (rd_int + reg_group_size <= rs_int)
  }
- 
+
 -function zvk_check_encdec(EGW: int, EGS: int) -> bool = (unsigned(vl) % EGS == 0) & (unsigned(vstart) % EGS == 0) & (2 ^ get_lmul_pow() * VLEN) >= EGW
 +function zvk_check_encdec(EGW: int, EGS: int) -> bool = {
 +  let LMUL_pow = get_lmul_pow();
 +  let LMUL_times_VLEN : int = if LMUL_pow < 0 then VLEN / (2 ^ abs_int(LMUL_pow)) else (2 ^ LMUL_pow) * VLEN in
 +  (unsigned(vl) % EGS == 0) & (unsigned(vstart) % EGS == 0) & LMUL_times_VLEN >= EGW
 +}
- 
+
  /*
   * Utility functions for Zvknh[ab]

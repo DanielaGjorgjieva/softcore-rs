@@ -15,9 +15,13 @@ module SMap = Types.SMap
 
 type core_config = int SMap.t
 
+let smap_of_list xs =
+  List.fold_left (fun acc (k, v) -> SMap.add k v acc) SMap.empty xs
+;;
+
 (** The RV64 static configuration **)
 let rv64_config : core_config =
-  SMap.of_list [ "extensions.V.vlen_exp", 3 (* Must be in range(3, 16) *) ]
+  smap_of_list [ "extensions.V.vlen_exp", 3 (* Must be in range(3, 16) *) ]
 ;;
 
 (** Returns the config value, if known at compile time. **)

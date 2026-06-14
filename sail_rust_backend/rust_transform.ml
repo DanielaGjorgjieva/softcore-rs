@@ -9,6 +9,10 @@ module SSet = Types.SSet
 module SMap = Types.SMap
 module Big_int = Libsail.Ast_util.Big_int
 
+let smap_of_list xs =
+  List.fold_left (fun acc (k, v) -> SMap.add k v acc) SMap.empty xs
+;;
+
 (* ————————————————————————— Transform Expressions —————————————————————————— *)
 
 let id_exp (ctx : context) (exp : rs_exp) : rs_exp = exp
@@ -534,7 +538,7 @@ let rec propagate_in_exp (ctx : bindings) (exp : rs_exp) : rs_exp =
   | RsLet (pat, pat_exp, next) ->
     (* We need to invalidate all bindings that are being re-defined *)
     let new_ids = ids_of_pat pat in
-    let ctx' = invalidate_bindings ctx (SSet.to_list new_ids) in
+    let ctx' = invalidate_bindings ctx (SSet.elements new_ids) in
     (* We keep the old bindings in the let expression, but we use the new bindings in the body of the let expression *)
     RsLet (pat, propagate pat_exp, propagate_in_exp ctx' next)
   | RsLetMut (lexp, exp, next) ->
@@ -576,11 +580,11 @@ and propagate_in_pexp (ctx : bindings) (pexp : rs_pexp) : rs_pexp =
   (* Note: we could further optimize patters of the form `x if x == y`, but for now we don't. *)
   | RsPexp (pat, exp) ->
     let new_ids = ids_of_pat pat in
-    let ctx' = invalidate_bindings ctx (SSet.to_list new_ids) in
+    let ctx' = invalidate_bindings ctx (SSet.elements new_ids) in
     RsPexp (pat, propagate_in_exp ctx' exp)
   | RsPexpWhen (pat, cond, exp) ->
     let new_ids = ids_of_pat pat in
-    let ctx' = invalidate_bindings ctx (SSet.to_list new_ids) in
+    let ctx' = invalidate_bindings ctx (SSet.elements new_ids) in
     RsPexpWhen (pat, propagate_in_exp ctx' cond, propagate_in_exp ctx' exp)
 
 and propagate_in_lexp (ctx : bindings) (lexp : rs_lexp) : rs_lexp =
@@ -1719,8 +1723,8 @@ let optimizer (ctx : context) (rust_program : rs_program) : rs_program =
   let inline_fun = get_inline_funs rust_program in
   let defs =
     { ctx.defs with
-      num_constants = SMap.of_list constants
-    ; inline_fun = SMap.of_list inline_fun
+      num_constants = smap_of_list constants
+    ; inline_fun = smap_of_list inline_fun
     }
   in
   let ctx = { ctx with defs } in

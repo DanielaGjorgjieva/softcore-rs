@@ -79,7 +79,7 @@ let rec exp_call_set (texp : tannot exp) (arch : arch_t) (ctx : sail_ctx) : sail
   | E_vector_append (exp1, exp2) -> ctx
   | E_list exp_list -> List.fold_left (fold_set arch) ctx exp_list
   | E_cons (exp1, exp2) -> ctx
-  | E_struct fexp_list -> ctx
+  | E_struct (_, fexp_list) -> ctx
   | E_struct_update (exp, fexp_list) -> ctx
   | E_field (exp, id) -> exp_call_set exp arch ctx
   | E_match (exp, pexp_list) ->
